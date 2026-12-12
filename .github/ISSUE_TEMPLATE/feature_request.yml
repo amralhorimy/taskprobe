@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a focused improvement to TaskProbe.
+title: "[Feature]: "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What testing need is not currently met?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the smallest behavior that would address the need.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and limitations
+      description: What alternatives have you considered? Note any framework or broker semantics involved.
+    validations:
+      required: false

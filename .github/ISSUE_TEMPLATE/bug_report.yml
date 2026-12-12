@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible defect in TaskProbe.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: Before submitting, check whether the issue is about a documented unsupported behavior.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the observed behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Include a small example and the exact command or test.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include TaskProbe, Python, OS, and optional adapter versions.
+    validations:
+      required: true

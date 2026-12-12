@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/amralhorimy/taskprobe/security/advisories/new
+    about: Report vulnerabilities privately. See SECURITY.md if private reporting is unavailable.
+  - name: Questions and usage help
+    url: https://github.com/amralhorimy/taskprobe/blob/main/docs/index.md
+    about: Read the user guide before filing an issue.
