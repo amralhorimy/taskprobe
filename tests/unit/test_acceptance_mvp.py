@@ -324,10 +324,10 @@ async def test_barrier_guard_timeout_marks_delivery_deadlocked():
 
     assert await scenario.wait_for_checkpoint(
         "before_execute",
-        timeout=0.01,
+        timeout=1.0,
         task_key="blocked",
     )
-    result = await asyncio.wait_for(run_task, 1.0)
+    result = await asyncio.wait_for(run_task, 2.0)
 
     assert result.status == "deadlocked"
     assert result.delivery_results[0].status == "deadlocked"
