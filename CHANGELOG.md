@@ -2,7 +2,7 @@
 
 Notable changes to TaskProbe are recorded here.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-13
 
 ### Added
 
