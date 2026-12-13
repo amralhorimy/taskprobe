@@ -46,6 +46,13 @@ separate from a fault that simulates an already-timed-out attempt.
 emitted for exceptions, cancellation, timeout, or deadlock. `after_attempt`
 is emitted once for every attempt that reaches a terminal attempt outcome,
 after cooperative cleanup completes or a documented cleanup limit is reached.
+The event is recorded before any `after_attempt` barrier wait, so a barrier arrival is
+observable before the wait is released.
+
+At `on_cancel`, `Fault.cancel()` is observable as a reached cancellation fault injection.
+It participates in the same cooperative cleanup and cancellation propagation as the
+cancellation that reached the checkpoint; it does not attempt to terminate a worker that
+does not cooperate.
 
 Other combinations are unsupported and rejected. `count=1` is the default for
 `inject(..., count=N)`; `N` counts invocations of the selected checkpoint,

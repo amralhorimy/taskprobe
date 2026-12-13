@@ -35,6 +35,9 @@ status and could imply a framework acknowledgement outcome. `status` is one of
 `DeliveryResult` is a minimal read-only summary for one delivery:
 `delivery_id`, `task_key`, `status`, `attempt_count`, `retry_delays`, and
 `terminal_reason`.
+`AttemptResult` provides the smallest useful per-attempt view: `attempt`, `outcome`,
+`error`, and `retry_scheduled`. It is serialized alongside `DeliveryResult` and does
+not add timestamps or application payload objects.
 
 Mixed scenario outcomes use `status="mixed"`. A scenario is `completed` only
 when every logical task is terminal `completed`; `failed` only when tasks exist

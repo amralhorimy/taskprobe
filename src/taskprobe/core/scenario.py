@@ -12,7 +12,14 @@ from ..clock.real import RealClock
 from ..exceptions import ScenarioConfigurationError, UnsupportedCheckpointError
 from ..faults import Fault
 from ..probes.recorder import Probe
-from ..types import DeliveryResult, FaultRecord, LifecycleEvent, ScenarioResult, TaskResult
+from ..types import (
+    AttemptResult,
+    DeliveryResult,
+    FaultRecord,
+    LifecycleEvent,
+    ScenarioResult,
+    TaskResult,
+)
 
 Worker = Callable[[Any], Any | Awaitable[Any]]
 
@@ -80,16 +87,28 @@ class WorkerScenario:
         cleanup_timeout: float = 1.0,
         probe: Probe | None = None,
     ) -> None:
-        if max_attempts < 1:
+        if not callable(worker):
+            raise ScenarioConfigurationError("worker must be callable")
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
             raise ScenarioConfigurationError("max_attempts must be at least 1")
-        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ScenarioConfigurationError("timeout must be positive or None")
-        if not math.isfinite(cleanup_timeout) or cleanup_timeout <= 0:
+        if (
+            isinstance(cleanup_timeout, bool)
+            or not isinstance(cleanup_timeout, (int, float))
+            or not math.isfinite(cleanup_timeout)
+            or cleanup_timeout <= 0
+        ):
             raise ScenarioConfigurationError("cleanup_timeout must be positive")
-        if any(not isinstance(exc, type) or not issubclass(exc, Exception) for exc in retry_on):
-            raise ScenarioConfigurationError(
-                "retry_on must contain Exception subclasses, not BaseException"
-            )
+        if not isinstance(retry_on, tuple) or any(
+            not isinstance(exc, type) or not issubclass(exc, Exception) for exc in retry_on
+        ):
+            raise ScenarioConfigurationError("retry_on must be a tuple of Exception subclasses")
         if clock is not None and (
             not callable(getattr(clock, "now", None)) or not callable(getattr(clock, "sleep", None))
         ):
@@ -148,7 +167,7 @@ class WorkerScenario:
     def _resolve_id(value: str | None, kind: str) -> str:
         if value is None:
             return str(uuid.uuid4())
-        if not value:
+        if not isinstance(value, str) or not value:
             raise ScenarioConfigurationError(f"{kind}_id/key must not be empty")
         return value
 
@@ -162,8 +181,10 @@ class WorkerScenario:
         *,
         count: int = 1,
     ) -> list[str]:
-        if count < 1:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ScenarioConfigurationError("redelivery count must be at least 1")
+        if not isinstance(task_key, str) or not task_key:
+            raise ScenarioConfigurationError("task_key must be a non-empty string")
         if task_key not in self._task_delivery_ids:
             raise ScenarioConfigurationError(f"unknown task_key: {task_key}")
         if self._task_states[task_key] not in {"ENQUEUED", "RUNNING"}:
@@ -199,9 +220,13 @@ class WorkerScenario:
         task_key: str | None = None,
         count: int = 1,
     ) -> None:
+        if not isinstance(fault, Fault):
+            raise ScenarioConfigurationError("fault must be a Fault")
+        if not isinstance(at, str):
+            raise ScenarioConfigurationError("checkpoint name must be a string")
         if at not in CORE_CHECKPOINTS:
             raise UnsupportedCheckpointError(f"unsupported checkpoint: {at}")
-        if count < 1:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ScenarioConfigurationError("fault count must be at least 1")
         supported_at = FAULT_CHECKPOINTS.get(fault.kind)
         if supported_at is None:
@@ -223,7 +248,12 @@ class WorkerScenario:
     ) -> None:
         if checkpoint not in CORE_CHECKPOINTS:
             raise UnsupportedCheckpointError(f"unsupported checkpoint: {checkpoint}")
-        if not math.isfinite(guard_timeout) or guard_timeout <= 0:
+        if (
+            isinstance(guard_timeout, bool)
+            or not isinstance(guard_timeout, (int, float))
+            or not math.isfinite(guard_timeout)
+            or guard_timeout <= 0
+        ):
             raise ScenarioConfigurationError("barrier guard timeout must be positive")
         key = self._barrier_key(checkpoint, task_key)
         self._barriers[key] = _Barrier(
@@ -243,7 +273,12 @@ class WorkerScenario:
         timeout: float = 5.0,
         task_key: str | None = None,
     ) -> Awaitable[bool]:
-        if not math.isfinite(timeout) or timeout <= 0:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ScenarioConfigurationError("checkpoint timeout must be positive")
         key = self._barrier_key(checkpoint, task_key)
         barrier = self._barriers.get(key)
@@ -532,85 +567,150 @@ class WorkerScenario:
     ) -> DeliveryResult:
         attempt_count = 0
         delivery_retry_delays: list[float] = []
+        attempt_results: list[AttemptResult] = []
         terminal_status = "failed"
         terminal_reason: str | None = None
         try:
             while attempt_count < self.max_attempts:
                 attempt_count += 1
+                attempt_outcome = "failed"
+                attempt_error: str | None = None
+                retry_scheduled = False
                 self._record("DELIVERED", task_key, delivery_id, attempt_count)
                 self._record("RUNNING", task_key, delivery_id, attempt_count)
-                try:
-                    await self._checkpoint("before_execute", task_key)
-                except _CheckpointTimedOut:
-                    terminal_status = "deadlocked"
-                    terminal_reason = "checkpoint_guard_timeout"
-                    self._record(
-                        "DEADLOCKED",
-                        task_key,
-                        delivery_id,
-                        attempt_count,
-                        terminal_reason,
-                    )
-                    break
-
-                fault = self._fault_for("before_execute", task_key)
                 outcome_error: Exception | None = None
-                if fault is not None and fault.kind == "exception":
-                    outcome_error = fault.value
-                    terminal_status = "failed"
-                    terminal_reason = type(outcome_error).__name__
+                try:
+                    try:
+                        await self._checkpoint("before_execute", task_key)
+                    except _CheckpointTimedOut:
+                        terminal_status = "deadlocked"
+                        terminal_reason = "checkpoint_guard_timeout"
+                        attempt_outcome = "deadlocked"
+                        attempt_error = terminal_reason
+                        self._record(
+                            "DEADLOCKED",
+                            task_key,
+                            delivery_id,
+                            attempt_count,
+                            terminal_reason,
+                        )
+                        break
+
+                    fault = self._fault_for("before_execute", task_key)
+                    if fault is not None and fault.kind == "exception":
+                        outcome_error = fault.value
+                        terminal_status = "failed"
+                        terminal_reason = type(outcome_error).__name__
+                        attempt_outcome = "failed"
+                        attempt_error = terminal_reason
+                        self._record(
+                            "FAILED",
+                            task_key,
+                            delivery_id,
+                            attempt_count,
+                            terminal_reason,
+                        )
+                    elif fault is not None and fault.kind == "cancel":
+                        terminal_status = "cancelled"
+                        terminal_reason = "Fault.cancel"
+                        attempt_outcome = "cancelled"
+                        attempt_error = terminal_reason
+                        self._record("CANCELLED", task_key, delivery_id, attempt_count)
+                        self._record("on_cancel", task_key, delivery_id, attempt_count)
+                        self._fault_for("on_cancel", task_key)
+                        await self._checkpoint("on_cancel", task_key)
+                    else:
+                        if fault is not None and fault.kind == "delay":
+                            await self.clock.sleep(fault.value)
+                        try:
+                            outcome, outcome_error, reason = await self._run_attempt(
+                                payload,
+                                task_key=task_key,
+                                delivery_id=delivery_id,
+                                attempt=attempt_count,
+                            )
+                            terminal_status = outcome
+                            terminal_reason = reason
+                            attempt_outcome = outcome
+                            attempt_error = reason
+                            if outcome == "completed":
+                                self._record(
+                                    "COMPLETED",
+                                    task_key,
+                                    delivery_id,
+                                    attempt_count,
+                                )
+                                self._record(
+                                    "after_execute",
+                                    task_key,
+                                    delivery_id,
+                                    attempt_count,
+                                )
+                                await self._checkpoint("after_execute", task_key)
+                            else:
+                                self._record(
+                                    outcome.upper(),
+                                    task_key,
+                                    delivery_id,
+                                    attempt_count,
+                                    reason,
+                                )
+                        except asyncio.CancelledError:
+                            terminal_status = "cancelled"
+                            terminal_reason = "scenario_cancelled"
+                            attempt_outcome = "cancelled"
+                            attempt_error = terminal_reason
+                            self._record("CANCELLED", task_key, delivery_id, attempt_count)
+                            raise
+
+                    if outcome_error is not None:
+                        retry = (
+                            any(isinstance(outcome_error, kind) for kind in self.retry_on)
+                            and attempt_count < self.max_attempts
+                        )
+                    elif terminal_status == "cancelled":
+                        retry = self.retry_cancelled and attempt_count < self.max_attempts
+                    elif terminal_status == "timed_out":
+                        retry = self.retry_timed_out and attempt_count < self.max_attempts
+                    else:
+                        retry = False
+
+                    retry_scheduled = retry
+                    if not retry:
+                        break
+                finally:
                     self._record(
-                        "FAILED",
+                        "after_attempt",
                         task_key,
                         delivery_id,
                         attempt_count,
                         terminal_reason,
                     )
-                elif fault is not None and fault.kind == "cancel":
-                    terminal_status = "cancelled"
-                    terminal_reason = "Fault.cancel"
-                    self._record("CANCELLED", task_key, delivery_id, attempt_count)
-                    self._record("on_cancel", task_key, delivery_id, attempt_count)
-                    self._fault_for("on_cancel", task_key)
-                    await self._checkpoint("on_cancel", task_key)
-                else:
-                    if fault is not None and fault.kind == "delay":
-                        await self.clock.sleep(fault.value)
                     try:
-                        outcome, outcome_error, reason = await self._run_attempt(
-                            payload,
-                            task_key=task_key,
-                            delivery_id=delivery_id,
-                            attempt=attempt_count,
+                        await self._checkpoint("after_attempt", task_key)
+                    except _CheckpointTimedOut as exc:
+                        terminal_status = "deadlocked"
+                        terminal_reason = f"checkpoint_guard_timeout:{exc.checkpoint}"
+                        attempt_outcome = "deadlocked"
+                        attempt_error = terminal_reason
+                        retry_scheduled = False
+                        self._record(
+                            "DEADLOCKED",
+                            task_key,
+                            delivery_id,
+                            attempt_count,
+                            terminal_reason,
                         )
-                        terminal_status = outcome
-                        terminal_reason = reason
-                        if outcome == "completed":
-                            self._record("COMPLETED", task_key, delivery_id, attempt_count)
-                            self._record("after_execute", task_key, delivery_id, attempt_count)
-                            await self._checkpoint("after_execute", task_key)
-                            break
-                        if outcome in {"failed", "cancelled", "timed_out"}:
-                            self._record(
-                                outcome.upper(), task_key, delivery_id, attempt_count, reason
-                            )
-                    except asyncio.CancelledError:
-                        self._record("CANCELLED", task_key, delivery_id, attempt_count)
-                        raise
-
-                if outcome_error is not None:
-                    retry = (
-                        any(isinstance(outcome_error, kind) for kind in self.retry_on)
-                        and attempt_count < self.max_attempts
+                    attempt_results.append(
+                        AttemptResult(
+                            attempt=attempt_count,
+                            outcome=attempt_outcome,
+                            error=attempt_error,
+                            retry_scheduled=retry_scheduled,
+                        )
                     )
-                elif terminal_status == "cancelled":
-                    retry = self.retry_cancelled and attempt_count < self.max_attempts
-                elif terminal_status == "timed_out":
-                    retry = self.retry_timed_out and attempt_count < self.max_attempts
-                else:
-                    retry = False
 
-                if not retry:
+                if terminal_status == "deadlocked":
                     break
                 delay = await self._schedule_retry(
                     task_key=task_key,
@@ -628,30 +728,18 @@ class WorkerScenario:
                 attempt_count,
                 terminal_reason,
             )
+            if attempt_results:
+                previous = attempt_results[-1]
+                attempt_results[-1] = AttemptResult(
+                    attempt=previous.attempt,
+                    outcome="deadlocked",
+                    error=terminal_reason,
+                    retry_scheduled=False,
+                )
         except asyncio.CancelledError:
             terminal_status = "cancelled"
             terminal_reason = "scenario_cancelled"
             raise
-        finally:
-            try:
-                await self._checkpoint("after_attempt", task_key)
-            except _CheckpointTimedOut as exc:
-                terminal_status = "deadlocked"
-                terminal_reason = f"checkpoint_guard_timeout:{exc.checkpoint}"
-                self._record(
-                    "DEADLOCKED",
-                    task_key,
-                    delivery_id,
-                    attempt_count,
-                    terminal_reason,
-                )
-            self._record(
-                "after_attempt",
-                task_key,
-                delivery_id,
-                attempt_count,
-                terminal_reason,
-            )
 
         result = DeliveryResult(
             delivery_id=delivery_id,
@@ -660,6 +748,7 @@ class WorkerScenario:
             attempt_count=attempt_count,
             retry_delays=tuple(delivery_retry_delays),
             terminal_reason=terminal_reason,
+            attempt_results=tuple(attempt_results),
         )
         self._delivery_results[delivery_id] = result
         return result

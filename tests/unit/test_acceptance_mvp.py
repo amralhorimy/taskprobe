@@ -51,7 +51,7 @@ async def test_exception_retry_then_success():
     states = [event.state for event in result.lifecycle_events]
     assert states.count("before_retry") == 2
     assert states.count("after_execute") == 1
-    assert states.count("after_attempt") == 1
+    assert states.count("after_attempt") == 3
 
 
 @pytest.mark.asyncio
@@ -547,3 +547,245 @@ def test_virtual_clock_rejects_non_finite_time_values():
         VirtualClock(float("nan"))
     with pytest.raises(ValueError):
         Fault.delay(float("inf"))
+
+
+@pytest.mark.asyncio
+async def test_after_attempt_runs_once_per_actual_attempt():
+    calls = 0
+
+    async def worker(_payload):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise ValueError("temporary")
+        return "ok"
+
+    scenario = WorkerScenario(worker, max_attempts=3)
+    scenario.enqueue({})
+
+    result = await scenario.run()
+
+    assert result.status == "completed"
+    assert calls == 3
+    assert sum(event.state == "after_attempt" for event in result.lifecycle_events) == 3
+
+
+@pytest.mark.asyncio
+async def test_after_attempt_runs_for_terminal_exception():
+    async def worker(_payload):
+        raise KeyError("terminal")
+
+    scenario = WorkerScenario(worker, max_attempts=3, retry_on=(ValueError,))
+    scenario.enqueue({})
+
+    result = await scenario.run()
+
+    assert result.status == "failed"
+    assert sum(event.state == "after_attempt" for event in result.lifecycle_events) == 1
+    assert result.delivery_results[0].attempt_results[0].outcome == "failed"
+
+
+@pytest.mark.asyncio
+async def test_after_attempt_runs_for_explicit_cancellation():
+    started = asyncio.Event()
+
+    async def worker(_payload):
+        started.set()
+        await asyncio.Future()
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({})
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(started.wait(), 1.0)
+    scenario.cancel_attempt()
+
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert result.status == "cancelled"
+    assert sum(event.state == "after_attempt" for event in result.lifecycle_events) == 1
+    assert result.delivery_results[0].attempt_results[0].outcome == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_after_attempt_runs_for_timeout():
+    async def worker(_payload):
+        await asyncio.Future()
+
+    scenario = WorkerScenario(worker, timeout=0.01)
+    scenario.enqueue({})
+
+    result = await asyncio.wait_for(scenario.run(), 1.0)
+
+    assert result.status == "timed_out"
+    assert sum(event.state == "after_attempt" for event in result.lifecycle_events) == 1
+    assert result.delivery_results[0].attempt_results[0].outcome == "timed_out"
+
+
+@pytest.mark.asyncio
+async def test_on_cancel_fault_is_recorded_and_cancellation_is_propagated():
+    async def worker(_payload):
+        return None
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({}, task_key="cancelled")
+    scenario.inject(Fault.cancel(), at="before_execute", task_key="cancelled")
+    scenario.inject(Fault.cancel(), at="on_cancel", task_key="cancelled")
+
+    result = await scenario.run()
+
+    assert result.status == "cancelled"
+    assert [record.checkpoint for record in result.faults] == [
+        "before_execute",
+        "on_cancel",
+    ]
+    assert sum(event.state == "on_cancel" for event in result.lifecycle_events) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sleeper_heap_stays_bounded_and_order_is_stable():
+    clock = VirtualClock()
+
+    async def sleeper() -> None:
+        await clock.sleep(100.0)
+
+    tasks = [asyncio.create_task(sleeper()) for _ in range(500)]
+    await asyncio.sleep(0)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert len(clock._sleepers) <= 500
+
+    tasks = [asyncio.create_task(sleeper()) for _ in range(500)]
+    await asyncio.sleep(0)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert len(clock._sleepers) <= 100
+
+
+@pytest.mark.asyncio
+async def test_attempt_results_expose_each_actual_attempt():
+    calls = 0
+
+    async def worker(_payload):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise ValueError("temporary")
+        return "ok"
+
+    scenario = WorkerScenario(worker, max_attempts=3)
+    scenario.enqueue({})
+
+    result = await scenario.run()
+    attempts = result.delivery_results[0].attempt_results
+
+    assert len(attempts) == 3
+    assert [attempt.attempt for attempt in attempts] == [1, 2, 3]
+    assert [attempt.outcome for attempt in attempts] == [
+        "failed",
+        "failed",
+        "completed",
+    ]
+    assert attempts[0].error == "ValueError"
+    assert attempts[0].retry_scheduled is True
+    assert attempts[2].retry_scheduled is False
+
+
+@pytest.mark.asyncio
+async def test_mixed_task_outcomes_are_not_misclassified():
+    async def completed_worker(payload):
+        if payload["ok"]:
+            return "ok"
+        raise ValueError("bad")
+
+    scenario = WorkerScenario(completed_worker)
+    scenario.enqueue({"ok": True}, task_key="ok")
+    scenario.enqueue({"ok": False}, task_key="bad")
+
+    result = await scenario.run()
+
+    assert result.status == "mixed"
+
+
+@pytest.mark.asyncio
+async def test_after_attempt_event_is_visible_before_barrier_release():
+    async def worker(_payload):
+        return "ok"
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({})
+    scenario.pause_at("after_attempt")
+    run_task = asyncio.create_task(scenario.run())
+
+    assert await scenario.wait_for_checkpoint("after_attempt", timeout=1.0)
+    assert sum(event.state == "after_attempt" for event in scenario._lifecycle_events) == 1
+
+    scenario.release_checkpoint("after_attempt")
+    result = await asyncio.wait_for(run_task, 1.0)
+    assert result.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_completion_wins_when_completion_and_timeout_are_ready_together():
+    class ImmediateClock:
+        def now(self):
+            return 0.0
+
+        async def sleep(self, _delay):
+            await asyncio.sleep(0)
+
+    async def worker(_payload):
+        await asyncio.sleep(0)
+        return "ok"
+
+    scenario = WorkerScenario(worker, clock=ImmediateClock(), timeout=0.01)
+    scenario.enqueue({})
+
+    result = await asyncio.wait_for(scenario.run(), 1.0)
+
+    assert result.status == "completed"
+    assert result.delivery_results[0].attempt_results[0].outcome == "completed"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_wins_when_completion_and_cancellation_are_ready_together():
+    started = asyncio.Event()
+
+    async def worker(_payload):
+        started.set()
+        await asyncio.sleep(0)
+        return "ok"
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({})
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(started.wait(), 1.0)
+    scenario.cancel_attempt()
+
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert result.status == "cancelled"
+    assert result.delivery_results[0].attempt_results[0].outcome == "cancelled"
+
+
+def test_important_public_configuration_is_validated_early():
+    async def worker(_payload):
+        return None
+
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(None)
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(worker, max_attempts=True)
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(worker, timeout=True)
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(worker, retry_on=(Exception, asyncio.CancelledError))
+
+    scenario = WorkerScenario(worker)
+    with pytest.raises(ScenarioConfigurationError):
+        scenario.enqueue({}, task_key="")
+    with pytest.raises(ScenarioConfigurationError):
+        scenario.enqueue({}, delivery_id=123)

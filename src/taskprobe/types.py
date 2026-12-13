@@ -31,6 +31,14 @@ class EffectRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class AttemptResult:
+    attempt: int
+    outcome: str
+    error: str | None = None
+    retry_scheduled: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class DeliveryResult:
     delivery_id: str
     task_key: str
@@ -38,6 +46,7 @@ class DeliveryResult:
     attempt_count: int
     retry_delays: tuple[float, ...] = ()
     terminal_reason: str | None = None
+    attempt_results: tuple[AttemptResult, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
