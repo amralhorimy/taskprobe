@@ -2,6 +2,19 @@
 
 Notable changes to TaskProbe are recorded here.
 
+## [0.1.1] - 2026-12-13
+
+### Fixed
+
+- Made per-attempt outcomes and retry scheduling consistent and explicit.
+- Hardened cancellation cleanup, timeout/cancellation race handling, and
+  virtual-clock input validation and sleeper cleanup.
+
+### Packaging
+
+- Added project URLs and package metadata, and verified the typing marker and
+  pytest plugin entry point in built distributions.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

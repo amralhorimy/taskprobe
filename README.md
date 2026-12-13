@@ -149,7 +149,7 @@ future work.
 ## Contributing and license
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development and testing instructions,
-and [CHANGELOG.md](CHANGELOG.md) for the unreleased v0.1.0 notes. TaskProbe is
+and [CHANGELOG.md](CHANGELOG.md) for release notes. TaskProbe is
 distributed under the [MIT License](LICENSE). See [VERSIONING.md](VERSIONING.md)
 for the versioning policy and [SECURITY.md](SECURITY.md) for vulnerability
 reporting.

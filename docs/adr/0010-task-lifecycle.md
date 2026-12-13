@@ -21,8 +21,11 @@ Delivery states:
 `DELIVERED`, `RUNNING`, `RETRY_SCHEDULED`, `COMPLETED`, `FAILED`,
 `CANCELLED`, `TIMED_OUT`, or `DEADLOCKED`.
 
-Attempt outcomes:
-`COMPLETED`, `FAILED`, `CANCELLED`, `TIMED_OUT`, or `DEADLOCKED`.
+Attempt outcomes are serialized as lowercase strings:
+`completed`, `failed`, `cancelled`, `timed_out`, or `deadlocked`.
+The `AttemptResult.retry_scheduled` field is true exactly when the corresponding
+attempt emitted a `RETRY_SCHEDULED` lifecycle event; retry eligibility alone is
+not enough.
 
 Allowed transitions:
 

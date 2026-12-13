@@ -13,6 +13,7 @@ from ..exceptions import ScenarioConfigurationError, UnsupportedCheckpointError
 from ..faults import Fault
 from ..probes.recorder import Probe
 from ..types import (
+    AttemptOutcome,
     AttemptResult,
     DeliveryResult,
     FaultRecord,
@@ -416,7 +417,7 @@ class WorkerScenario:
         task_key: str,
         delivery_id: str,
     ) -> None:
-        if not worker_task.done():
+        if not worker_task.done() and worker_task.cancelling() == 0:
             worker_task.cancel()
         done, _ = await asyncio.wait({worker_task}, timeout=self.cleanup_timeout)
         if worker_task in done:
@@ -468,7 +469,7 @@ class WorkerScenario:
         task_key: str,
         delivery_id: str,
         attempt: int,
-    ) -> tuple[str, Exception | None, str | None]:
+    ) -> tuple[AttemptOutcome, Exception | None, str | None]:
         worker_task = asyncio.create_task(self._call_worker(payload))
         cancel_event = asyncio.Event()
         self._register_active(task_key, worker_task, cancel_event)
@@ -481,7 +482,7 @@ class WorkerScenario:
         wait_set: set[asyncio.Task[Any]] = {worker_task, cancel_waiter}
         if deadline_task is not None:
             wait_set.add(deadline_task)
-        outcome = "completed"
+        outcome: AttemptOutcome = "completed"
         error: Exception | None = None
         reason: str | None = None
         try:
@@ -573,7 +574,7 @@ class WorkerScenario:
         try:
             while attempt_count < self.max_attempts:
                 attempt_count += 1
-                attempt_outcome = "failed"
+                attempt_outcome: AttemptOutcome = "failed"
                 attempt_error: str | None = None
                 retry_scheduled = False
                 self._record("DELIVERED", task_key, delivery_id, attempt_count)
@@ -730,11 +731,17 @@ class WorkerScenario:
             )
             if attempt_results:
                 previous = attempt_results[-1]
+                retry_scheduled = any(
+                    event.delivery_id == delivery_id
+                    and event.attempt == attempt_count
+                    and event.state == "RETRY_SCHEDULED"
+                    for event in self._lifecycle_events
+                )
                 attempt_results[-1] = AttemptResult(
                     attempt=previous.attempt,
                     outcome="deadlocked",
                     error=terminal_reason,
-                    retry_scheduled=False,
+                    retry_scheduled=retry_scheduled,
                 )
         except asyncio.CancelledError:
             terminal_status = "cancelled"

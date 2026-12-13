@@ -549,6 +549,479 @@ def test_virtual_clock_rejects_non_finite_time_values():
         Fault.delay(float("inf"))
 
 
+@pytest.mark.parametrize(
+    "value",
+    [True, "1", None, 1j, float("nan"), float("inf"), float("-inf")],
+)
+def test_virtual_clock_start_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        VirtualClock(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, "1", None, 1j, float("nan"), float("inf"), float("-inf"), -1],
+)
+@pytest.mark.asyncio
+async def test_virtual_clock_sleep_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        await VirtualClock().sleep(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, "1", None, 1j, float("nan"), float("inf"), float("-inf"), -1],
+)
+def test_virtual_clock_advance_rejects_invalid_values(value):
+    with pytest.raises(ValueError):
+        VirtualClock().advance(value)
+
+
+@pytest.mark.parametrize("value", [0, 1, 0.0, 1.5])
+def test_virtual_clock_accepts_valid_start_and_advance_values(value):
+    clock = VirtualClock(value)
+    assert clock.now() == value
+    clock.advance(0)
+    assert clock.now() == value
+
+
+@pytest.mark.asyncio
+async def test_virtual_clock_accepts_zero_and_integer_sleep_values():
+    clock = VirtualClock()
+    await clock.sleep(0)
+    sleeper = asyncio.create_task(clock.sleep(1))
+    await asyncio.sleep(0)
+    clock.advance(1)
+    await sleeper
+
+
+@pytest.mark.asyncio
+async def test_attempt_result_supports_all_lowercase_terminal_outcomes():
+    async def completed_worker(_payload):
+        return "ok"
+
+    async def failed_worker(_payload):
+        raise ValueError("terminal")
+
+    async def blocked_worker(_payload):
+        await asyncio.Future()
+
+    scenarios = {
+        "completed": WorkerScenario(completed_worker),
+        "failed": WorkerScenario(failed_worker, retry_on=()),
+        "timed_out": WorkerScenario(blocked_worker, timeout=0.01),
+        "deadlocked": WorkerScenario(completed_worker),
+    }
+    scenarios["completed"].enqueue({})
+    scenarios["failed"].enqueue({})
+    scenarios["timed_out"].enqueue({})
+    scenarios["deadlocked"].enqueue({})
+    scenarios["deadlocked"].pause_at("before_execute", guard_timeout=0.01)
+
+    results = {outcome: await scenario.run() for outcome, scenario in scenarios.items()}
+
+    cancelled_started = asyncio.Event()
+
+    async def cancelled_worker(_payload):
+        cancelled_started.set()
+        await asyncio.Future()
+
+    cancelled_scenario = WorkerScenario(cancelled_worker)
+    cancelled_scenario.enqueue({})
+    cancelled_run = asyncio.create_task(cancelled_scenario.run())
+    await asyncio.wait_for(cancelled_started.wait(), 1.0)
+    cancelled_scenario.cancel_attempt()
+    results["cancelled"] = await asyncio.wait_for(cancelled_run, 1.0)
+
+    for outcome, result in results.items():
+        attempt = result.delivery_results[0].attempt_results[0]
+        assert attempt.outcome == outcome
+        assert (
+            json.loads(result.to_json())["delivery_results"][0]["attempt_results"][0]["outcome"]
+            == outcome
+        )
+
+
+@pytest.mark.asyncio
+async def test_virtual_clock_compacts_mixed_sleeper_workloads(monkeypatch):
+    clock = VirtualClock()
+    woke = []
+    active_count = 4
+
+    async def register_sleepers(entries):
+        registered = asyncio.Event()
+        started = 0
+
+        async def sleeper(key, delay):
+            nonlocal started
+            started += 1
+            if started == len(entries):
+                registered.set()
+            await clock.sleep(delay)
+            woke.append(key)
+
+        tasks = [asyncio.create_task(sleeper(key, delay)) for key, delay in entries]
+        await asyncio.wait_for(registered.wait(), 1.0)
+        return tasks
+
+    active_entries = [(f"active-{index}", 5) for index in range(active_count)]
+    active_tasks = await register_sleepers(active_entries)
+    cancelled_total = 0
+    for batch in range(4):
+        entries = [(f"cancelled-{batch}-{index}", 1000) for index in range(300)]
+        tasks = await register_sleepers(entries)
+        cancelled_total += len(tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        assert len(clock._sleepers) <= active_count + 127
+
+    assert cancelled_total == 1200
+    clock.advance(4)
+    assert woke == []
+    clock.advance(1)
+    await asyncio.gather(*active_tasks)
+    assert woke == [f"active-{index}" for index in range(active_count)]
+    clock.advance(995)
+    assert woke == [f"active-{index}" for index in range(active_count)]
+    assert clock._sleepers == []
+
+
+def _assert_no_new_pending_tasks(existing_tasks):
+    current = asyncio.current_task()
+    pending = [
+        task
+        for task in asyncio.all_tasks()
+        if task is not current and task not in existing_tasks and not task.done()
+    ]
+    assert pending == []
+
+
+@pytest.mark.asyncio
+async def test_completion_and_timeout_both_ready_select_completion():
+    class ControlledClock:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.expired = False
+            self._deadline = None
+
+        def now(self):
+            return 0.0
+
+        async def sleep(self, _delay):
+            self._deadline = asyncio.get_running_loop().create_future()
+            self.started.set()
+            await self._deadline
+
+        def expire(self):
+            self.expired = True
+            self._deadline.set_result(None)
+
+    clock = ControlledClock()
+    worker_started = asyncio.Event()
+    worker_completed = asyncio.Event()
+
+    async def worker(_payload):
+        worker_started.set()
+        asyncio.get_running_loop().call_soon(clock.expire)
+        worker_completed.set()
+        return "ok"
+
+    scenario = WorkerScenario(worker, clock=clock, timeout=1)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(worker_started.wait(), 1.0)
+    await asyncio.wait_for(clock.started.wait(), 1.0)
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert clock.expired and worker_completed.is_set()
+    assert result.status == "completed"
+    assert result.delivery_results[0].attempt_results[0].outcome == "completed"
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("COMPLETED") < states.index("after_execute") < states.index("after_attempt")
+    assert "on_timeout" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_timeout_ready_before_worker_completion_selects_timeout():
+    class ControlledClock:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self._deadline = None
+
+        def now(self):
+            return 0.0
+
+        async def sleep(self, _delay):
+            self._deadline = asyncio.get_running_loop().create_future()
+            self.started.set()
+            await self._deadline
+
+        def expire(self):
+            self._deadline.set_result(None)
+
+    clock = ControlledClock()
+    worker_started = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def worker(_payload):
+        worker_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned.set()
+
+    scenario = WorkerScenario(worker, clock=clock, timeout=1)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(worker_started.wait(), 1.0)
+    await asyncio.wait_for(clock.started.wait(), 1.0)
+    clock.expire()
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert result.status == "timed_out"
+    assert cleaned.is_set()
+    assert result.delivery_results[0].attempt_results[0].outcome == "timed_out"
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("on_timeout") < states.index("TIMED_OUT") < states.index("after_attempt")
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_worker_completion_before_timeout_cancels_deadline():
+    class ControlledClock:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self._deadline = None
+
+        def now(self):
+            return 0.0
+
+        async def sleep(self, _delay):
+            self._deadline = asyncio.get_running_loop().create_future()
+            self.started.set()
+            await self._deadline
+
+    clock = ControlledClock()
+    worker_started = asyncio.Event()
+
+    async def worker(_payload):
+        worker_started.set()
+        return "ok"
+
+    scenario = WorkerScenario(worker, clock=clock, timeout=1)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(worker_started.wait(), 1.0)
+    await asyncio.wait_for(clock.started.wait(), 1.0)
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert result.status == "completed"
+    assert clock._deadline.cancelled()
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("after_execute") < states.index("after_attempt")
+    assert "on_timeout" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_completion_and_explicit_cancellation_both_ready_select_cancellation():
+    started = asyncio.Event()
+    completed = asyncio.Event()
+    scenario: WorkerScenario
+
+    async def worker(_payload):
+        started.set()
+        asyncio.get_running_loop().call_soon(scenario.cancel_attempt)
+        completed.set()
+        return "ok"
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    result = await asyncio.wait_for(scenario.run(), 1.0)
+
+    assert started.is_set() and completed.is_set()
+    assert result.status == "cancelled"
+    assert result.delivery_results[0].attempt_results[0].outcome == "cancelled"
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("on_cancel") < states.index("CANCELLED") < states.index("after_attempt")
+    assert "after_execute" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_completion_before_explicit_cancellation_keeps_completion():
+    started = asyncio.Event()
+
+    async def worker(_payload):
+        started.set()
+        return "ok"
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(started.wait(), 1.0)
+    result = await asyncio.wait_for(run_task, 1.0)
+    scenario.cancel_attempt()
+
+    assert result.status == "completed"
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("after_execute") < states.index("after_attempt")
+    assert "on_cancel" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_explicit_cancellation_and_timeout_both_ready_select_cancellation():
+    class ControlledClock:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.expired = False
+            self._deadline = None
+
+        def now(self):
+            return 0.0
+
+        async def sleep(self, _delay):
+            self._deadline = asyncio.get_running_loop().create_future()
+            self.started.set()
+            await self._deadline
+
+        def expire(self):
+            self.expired = True
+            self._deadline.set_result(None)
+
+    clock = ControlledClock()
+    worker_started = asyncio.Event()
+
+    async def worker(_payload):
+        worker_started.set()
+        await asyncio.Future()
+
+    scenario = WorkerScenario(worker, clock=clock, timeout=1)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(worker_started.wait(), 1.0)
+    await asyncio.wait_for(clock.started.wait(), 1.0)
+    scenario.cancel_attempt()
+    clock.expire()
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert clock.expired
+    assert result.status == "cancelled"
+    states = [event.state for event in result.lifecycle_events]
+    assert "on_cancel" in states and "on_timeout" not in states
+    assert states.index("on_cancel") < states.index("after_attempt")
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_explicit_cancellation_before_timeout_cancels_deadline():
+    class ControlledClock:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self._deadline = None
+
+        def now(self):
+            return 0.0
+
+        async def sleep(self, _delay):
+            self._deadline = asyncio.get_running_loop().create_future()
+            self.started.set()
+            await self._deadline
+
+    clock = ControlledClock()
+    worker_started = asyncio.Event()
+
+    async def worker(_payload):
+        worker_started.set()
+        await asyncio.Future()
+
+    scenario = WorkerScenario(worker, clock=clock, timeout=1)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(worker_started.wait(), 1.0)
+    await asyncio.wait_for(clock.started.wait(), 1.0)
+    scenario.cancel_attempt()
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert result.status == "cancelled"
+    assert clock._deadline.cancelled()
+    states = [event.state for event in result.lifecycle_events]
+    assert "on_cancel" in states and "on_timeout" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_worker_finishing_during_cancellation_cleanup_keeps_cancelled_outcome():
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+
+    async def worker(_payload):
+        started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await allow_cleanup.wait()
+            cleanup_finished.set()
+            return "late success"
+
+    scenario = WorkerScenario(worker, cleanup_timeout=1)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(started.wait(), 1.0)
+    scenario.cancel_attempt()
+    await asyncio.wait_for(cleanup_started.wait(), 1.0)
+    assert not run_task.done()
+    allow_cleanup.set()
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert cleanup_finished.is_set()
+    assert result.status == "cancelled"
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("on_cancel") < states.index("CANCELLED") < states.index("after_attempt")
+    assert "after_execute" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("checkpoint", "expected_retry_scheduled"),
+    [("before_retry", False), ("after_retry_scheduled", True)],
+)
+async def test_attempt_retry_scheduled_reflects_lifecycle_event(
+    checkpoint,
+    expected_retry_scheduled,
+):
+    async def worker(_payload):
+        raise ValueError("retry")
+
+    scenario = WorkerScenario(worker, max_attempts=2)
+    scenario.enqueue({})
+    scenario.pause_at(checkpoint, guard_timeout=0.01)
+
+    result = await scenario.run()
+
+    attempt = result.delivery_results[0].attempt_results[0]
+    assert result.status == "deadlocked"
+    assert attempt.outcome == "deadlocked"
+    assert attempt.retry_scheduled is expected_retry_scheduled
+    has_schedule_event = any(event.state == "RETRY_SCHEDULED" for event in result.lifecycle_events)
+    assert has_schedule_event is expected_retry_scheduled
+
+
 @pytest.mark.asyncio
 async def test_after_attempt_runs_once_per_actual_attempt():
     calls = 0

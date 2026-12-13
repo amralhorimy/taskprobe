@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "taskprobe"
-version = "0.1.0"
-description = "Deterministic testing for asynchronous background workers"
+version = "0.1.1"
+description = "Async testing harness for background workers"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-authors = [{ name = "TaskProbe maintainers" }]
+authors = [{ name = "amralhorimy" }]
+keywords = ["asyncio", "background workers", "pytest", "testing", "task queues"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -20,6 +21,13 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
   "Topic :: Software Development :: Testing",
 ]
+
+[project.urls]
+Homepage = "https://github.com/amralhorimy/taskprobe"
+Repository = "https://github.com/amralhorimy/taskprobe"
+Documentation = "https://github.com/amralhorimy/taskprobe/tree/main/docs"
+Changelog = "https://github.com/amralhorimy/taskprobe/blob/main/CHANGELOG.md"
+Issues = "https://github.com/amralhorimy/taskprobe/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -44,6 +52,9 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+taskprobe = ["py.typed"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"

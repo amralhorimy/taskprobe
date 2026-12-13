@@ -37,7 +37,8 @@ status and could imply a framework acknowledgement outcome. `status` is one of
 `terminal_reason`.
 `AttemptResult` provides the smallest useful per-attempt view: `attempt`, `outcome`,
 `error`, and `retry_scheduled`. It is serialized alongside `DeliveryResult` and does
-not add timestamps or application payload objects.
+not add timestamps or application payload objects. `outcome` uses one of the
+lowercase values `completed`, `failed`, `cancelled`, `timed_out`, or `deadlocked`.
 
 Mixed scenario outcomes use `status="mixed"`. A scenario is `completed` only
 when every logical task is terminal `completed`; `failed` only when tasks exist

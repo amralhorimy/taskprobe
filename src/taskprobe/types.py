@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
+
+AttemptOutcome = Literal["completed", "failed", "cancelled", "timed_out", "deadlocked"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +35,7 @@ class EffectRecord:
 @dataclass(frozen=True, slots=True)
 class AttemptResult:
     attempt: int
-    outcome: str
+    outcome: AttemptOutcome
     error: str | None = None
     retry_scheduled: bool = False
 

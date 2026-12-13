@@ -63,6 +63,13 @@ first. On timeout, the core records `on_timeout`, cancels the active invocation,
 waits for its cleanup to finish, and either schedules a retry or makes the task
 terminal `timed_out`.
 
+When explicit cancellation and timeout are both ready when the attempt resolves,
+explicit cancellation takes precedence. If the worker and timeout are both ready,
+worker completion takes precedence over timeout. Explicit cancellation also takes
+precedence over simultaneous worker completion. These rules describe arbitration
+when the core observes the ready events; they do not imply that an event-loop
+callback that has not run is already ready.
+
 An application exception with no retry match is terminal `failed`. An application
 exception that matches `retry_on` but exhausts attempts is terminal `failed`;
 the retry schedule and terminal exception are not separate task states.
