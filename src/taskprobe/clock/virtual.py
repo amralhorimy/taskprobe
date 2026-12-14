@@ -26,7 +26,8 @@ class VirtualClock:
 
         loop = asyncio.get_running_loop()
         future = loop.create_future()
-        entry = (self._time + delay, next(self._sequence), future)
+        deadline = self._add_finite(self._time, delay, "sleep deadline")
+        entry = (deadline, next(self._sequence), future)
         heapq.heappush(self._sleepers, entry)
         self._sleepers_by_future.add(future)
         try:
@@ -51,13 +52,21 @@ class VirtualClock:
         seconds = self._validate_seconds(seconds, "time advancement")
         if seconds < 0:
             raise ValueError("clock cannot move backwards")
-        self._time += seconds
+        new_time = self._add_finite(self._time, seconds, "time advancement")
+        self._time = new_time
         while self._sleepers and self._sleepers[0][0] <= self._time:
             _, _, future = heapq.heappop(self._sleepers)
             self._sleepers_by_future.discard(future)
             self._cancelled_sleepers.discard(future)
             if not future.done():
                 future.set_result(None)
+
+    @staticmethod
+    def _add_finite(left: float, right: float, name: str) -> float:
+        result = left + right
+        if not math.isfinite(result):
+            raise ValueError(f"{name} must produce a finite time")
+        return result
 
     @staticmethod
     def _validate_seconds(value: object, name: str) -> float:

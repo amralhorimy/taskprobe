@@ -35,6 +35,10 @@ Linux and Windows.
 - Virtual clock and explicit checkpoint barriers.
 - Optional pytest fixture and Taskiq in-memory execution adapter.
 
+`AttemptOutcome` is exported from the package root for type annotations and
+public result inspection. Its supported values are `completed`, `failed`,
+`cancelled`, `timed_out`, and `deadlocked`.
+
 TaskProbe is deterministic only at its controlled checkpoints and instrumented
 operations. It cannot control arbitrary external I/O, calls to ordinary
 `asyncio.sleep()`, blocking synchronous code, or real process and broker

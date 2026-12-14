@@ -12,6 +12,9 @@ pip install "taskprobe[test]"
 The core package has no mandatory runtime dependencies. The `test` extra
 installs pytest and pytest-asyncio for the fixture integration.
 
+`AttemptOutcome` is a public type alias for per-attempt outcomes:
+`completed`, `failed`, `cancelled`, `timed_out`, and `deadlocked`.
+
 ## Run a worker scenario
 
 ```python

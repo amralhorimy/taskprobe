@@ -52,5 +52,54 @@ jobs:
         run: python -m build --sdist --wheel
       - name: Verify wheel contents
         run: python -c "import glob,zipfile; p=glob.glob('dist/*.whl')[0]; z=zipfile.ZipFile(p); n=set(z.namelist()); assert 'taskprobe/py.typed' in n; e=z.read(next(x for x in n if x.endswith('.dist-info/entry_points.txt'))).decode(); assert '[pytest11]' in e and 'taskprobe = taskprobe.pytest_plugin' in e"
+      - name: Verify clean wheel installation
+        run: |
+          python - <<'PY'
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+
+          root = pathlib.Path.cwd()
+          wheel = next((root / "dist").glob("*.whl"))
+          temp_root = pathlib.Path(tempfile.mkdtemp(prefix="taskprobe-wheel-"))
+          venv = temp_root / "venv"
+          subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+          python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+          subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", str(wheel)], check=True)
+          subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "pytest>=8", "pytest-asyncio>=0.23"], check=True)
+
+          probe = """
+          import pathlib
+          import taskprobe
+          from taskprobe import AttemptOutcome, AttemptResult, WorkerScenario
+
+          package = pathlib.Path(taskprobe.__file__).resolve()
+          assert "site-packages" in str(package), package
+          assert (package.parent / "py.typed").is_file()
+          assert AttemptOutcome is not None
+          assert AttemptResult is not None
+          assert WorkerScenario is not None
+          """
+          subprocess.run([str(python), "-c", probe], check=True, cwd=temp_root)
+
+          smoke = temp_root / "test_installed_smoke.py"
+          smoke.write_text(
+              "import pytest\\n"
+              "\\n"
+              "@pytest.mark.asyncio\\n"
+              "async def test_installed_plugin(taskprobe):\\n"
+              "    async def worker(payload):\\n"
+              "        return payload['ok']\\n"
+              "    scenario = taskprobe(worker)\\n"
+              "    scenario.enqueue({'ok': True})\\n"
+              "    result = await scenario.run()\\n"
+              "    assert result.status == 'completed'\\n",
+              encoding="utf-8",
+          )
+          subprocess.run([str(python), "-m", "pytest", "-q", "--trace-config", str(smoke)], check=True, cwd=temp_root)
+          shutil.rmtree(temp_root)
+          PY
       - name: Check distributions
         run: python -m twine check dist/*
