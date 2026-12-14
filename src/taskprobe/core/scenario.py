@@ -110,10 +110,16 @@ class WorkerScenario:
             not isinstance(exc, type) or not issubclass(exc, Exception) for exc in retry_on
         ):
             raise ScenarioConfigurationError("retry_on must be a tuple of Exception subclasses")
+        if not isinstance(retry_cancelled, bool):
+            raise ScenarioConfigurationError("retry_cancelled must be a boolean")
+        if not isinstance(retry_timed_out, bool):
+            raise ScenarioConfigurationError("retry_timed_out must be a boolean")
         if clock is not None and (
             not callable(getattr(clock, "now", None)) or not callable(getattr(clock, "sleep", None))
         ):
             raise ScenarioConfigurationError("clock must provide now() and async sleep()")
+        if probe is not None and not isinstance(probe, Probe):
+            raise ScenarioConfigurationError("probe must be a Probe")
 
         self.worker = worker
         self.clock = clock if clock is not None else RealClock()
@@ -487,7 +493,20 @@ class WorkerScenario:
         reason: str | None = None
         try:
             done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
-            if cancel_event.is_set():
+            if cancel_waiter in done:
+                outcome = "cancelled"
+                reason = "CancelledError"
+            elif worker_task in done:
+                try:
+                    worker_task.result()
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                    reason = "CancelledError"
+                except Exception as exc:
+                    outcome = "failed"
+                    error = exc
+                    reason = type(exc).__name__
+            elif cancel_event.is_set():
                 outcome = "cancelled"
                 reason = "CancelledError"
             elif deadline_task is not None and deadline_task in done and worker_task not in done:
@@ -500,16 +519,6 @@ class WorkerScenario:
                     delivery_id=delivery_id,
                 )
                 await self._checkpoint("on_timeout", task_key)
-            else:
-                try:
-                    worker_task.result()
-                except asyncio.CancelledError:
-                    outcome = "cancelled"
-                    reason = "CancelledError"
-                except Exception as exc:
-                    outcome = "failed"
-                    error = exc
-                    reason = type(exc).__name__
 
             if outcome in {"cancelled", "timed_out"}:
                 if outcome == "cancelled":

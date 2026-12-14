@@ -550,6 +550,10 @@ def test_virtual_clock_rejects_non_finite_time_values():
         VirtualClock(float("nan"))
     with pytest.raises(ValueError):
         Fault.delay(float("inf"))
+    with pytest.raises(ValueError):
+        Fault.delay(True)
+    with pytest.raises(ValueError):
+        Fault.delay("1")
 
 
 @pytest.mark.parametrize(
@@ -882,9 +886,45 @@ async def test_worker_completion_before_timeout_cancels_deadline():
 @pytest.mark.asyncio
 async def test_completion_and_explicit_cancellation_both_ready_select_cancellation():
     started = asyncio.Event()
+    completed = asyncio.Event()
+    cancellation_callback_ran = asyncio.Event()
+    scenario: WorkerScenario
+
+    async def worker(_payload):
+        started.set()
+
+        def cancel_callback():
+            cancellation_callback_ran.set()
+            scenario.cancel_attempt()
+
+        asyncio.get_running_loop().call_soon(cancel_callback)
+        completed.set()
+        return "ok"
+
+    scenario = WorkerScenario(worker)
+    scenario.enqueue({})
+    existing_tasks = set(asyncio.all_tasks())
+    run_task = asyncio.create_task(scenario.run())
+    await asyncio.wait_for(started.wait(), 1.0)
+    await asyncio.wait_for(completed.wait(), 1.0)
+    await asyncio.wait_for(cancellation_callback_ran.wait(), 1.0)
+    result = await asyncio.wait_for(run_task, 1.0)
+
+    assert started.is_set() and completed.is_set()
+    assert result.status == "cancelled"
+    assert result.delivery_results[0].attempt_results[0].outcome == "cancelled"
+    states = [event.state for event in result.lifecycle_events]
+    assert states.index("on_cancel") < states.index("CANCELLED") < states.index("after_attempt")
+    assert "after_execute" not in states
+    _assert_no_new_pending_tasks(existing_tasks)
+
+
+@pytest.mark.asyncio
+async def test_completion_before_explicit_cancellation_keeps_completion():
+    started = asyncio.Event()
     finish_worker = asyncio.Event()
     completed = asyncio.Event()
-    scenario: WorkerScenario
+    cancellation_was_set_after_completion = asyncio.Future()
 
     async def worker(_payload):
         started.set()
@@ -900,52 +940,17 @@ async def test_completion_and_explicit_cancellation_both_ready_select_cancellati
     worker_tasks = [task for tasks in scenario._active_tasks.values() for task in tasks]
     assert len(worker_tasks) == 1
 
-    loop = asyncio.get_running_loop()
-    cancellation_ready = loop.create_future()
-    cancellation_was_ready = False
-
-    def complete_then_cancel(_task):
-        nonlocal cancellation_was_ready
+    def cancel_after_completion(_task):
         scenario.cancel_attempt()
-        cancellation_was_ready = any(
-            event.is_set() for events in scenario._cancel_events.values() for event in events
+        cancellation_was_set_after_completion.set_result(
+            any(event.is_set() for events in scenario._cancel_events.values() for event in events)
         )
-        cancellation_ready.set_result(None)
 
-    worker_tasks[0].add_done_callback(complete_then_cancel)
-
+    worker_tasks[0].add_done_callback(cancel_after_completion)
     finish_worker.set()
     await asyncio.wait_for(completed.wait(), 1.0)
-    await asyncio.wait_for(cancellation_ready, 1.0)
-    await asyncio.gather(*worker_tasks)
-    assert worker_tasks[0].done()
-    assert cancellation_was_ready
     result = await asyncio.wait_for(run_task, 1.0)
-
-    assert started.is_set() and completed.is_set()
-    assert result.status == "cancelled"
-    assert result.delivery_results[0].attempt_results[0].outcome == "cancelled"
-    states = [event.state for event in result.lifecycle_events]
-    assert states.index("on_cancel") < states.index("CANCELLED") < states.index("after_attempt")
-    assert "after_execute" not in states
-    _assert_no_new_pending_tasks(existing_tasks)
-
-
-@pytest.mark.asyncio
-async def test_completion_before_explicit_cancellation_keeps_completion():
-    started = asyncio.Event()
-
-    async def worker(_payload):
-        started.set()
-        return "ok"
-
-    scenario = WorkerScenario(worker)
-    scenario.enqueue({})
-    existing_tasks = set(asyncio.all_tasks())
-    run_task = asyncio.create_task(scenario.run())
-    await asyncio.wait_for(started.wait(), 1.0)
-    result = await asyncio.wait_for(run_task, 1.0)
-    scenario.cancel_attempt()
+    await asyncio.wait_for(cancellation_was_set_after_completion, 1.0)
 
     assert result.status == "completed"
     states = [event.state for event in result.lifecycle_events]
@@ -1291,6 +1296,12 @@ def test_important_public_configuration_is_validated_early():
         WorkerScenario(worker, timeout=True)
     with pytest.raises(ScenarioConfigurationError):
         WorkerScenario(worker, retry_on=(Exception, asyncio.CancelledError))
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(worker, retry_cancelled=1)
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(worker, retry_timed_out="yes")
+    with pytest.raises(ScenarioConfigurationError):
+        WorkerScenario(worker, probe=object())
 
     scenario = WorkerScenario(worker)
     with pytest.raises(ScenarioConfigurationError):

@@ -20,6 +20,11 @@ class Fault:
 
     @classmethod
     def delay(cls, seconds: float) -> "Fault":
-        if not math.isfinite(seconds) or seconds < 0:
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds)
+            or seconds < 0
+        ):
             raise ValueError("Fault delay must be finite and non-negative")
         return cls("delay", seconds)
