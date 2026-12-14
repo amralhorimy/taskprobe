@@ -897,16 +897,29 @@ async def test_completion_and_explicit_cancellation_both_ready_select_cancellati
     existing_tasks = set(asyncio.all_tasks())
     run_task = asyncio.create_task(scenario.run())
     await asyncio.wait_for(started.wait(), 1.0)
-    finish_worker.set()
-    await asyncio.wait_for(completed.wait(), 1.0)
-
     worker_tasks = [task for tasks in scenario._active_tasks.values() for task in tasks]
     assert len(worker_tasks) == 1
+
+    loop = asyncio.get_running_loop()
+    cancellation_ready = loop.create_future()
+    cancellation_was_ready = False
+
+    def complete_then_cancel(_task):
+        nonlocal cancellation_was_ready
+        scenario.cancel_attempt()
+        cancellation_was_ready = any(
+            event.is_set() for events in scenario._cancel_events.values() for event in events
+        )
+        cancellation_ready.set_result(None)
+
+    worker_tasks[0].add_done_callback(complete_then_cancel)
+
+    finish_worker.set()
+    await asyncio.wait_for(completed.wait(), 1.0)
+    await asyncio.wait_for(cancellation_ready, 1.0)
     await asyncio.gather(*worker_tasks)
     assert worker_tasks[0].done()
-
-    scenario.cancel_attempt()
-    assert any(event.is_set() for events in scenario._cancel_events.values() for event in events)
+    assert cancellation_was_ready
     result = await asyncio.wait_for(run_task, 1.0)
 
     assert started.is_set() and completed.is_set()
