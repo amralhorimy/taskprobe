@@ -60,6 +60,7 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import textwrap
 
           root = pathlib.Path.cwd()
           wheel = next((root / "dist").glob("*.whl"))
@@ -86,16 +87,22 @@ jobs:
 
           smoke = temp_root / "test_installed_smoke.py"
           smoke.write_text(
-              "import pytest\\n"
-              "\\n"
-              "@pytest.mark.asyncio\\n"
-              "async def test_installed_plugin(taskprobe):\\n"
-              "    async def worker(payload):\\n"
-              "        return payload['ok']\\n"
-              "    scenario = taskprobe(worker)\\n"
-              "    scenario.enqueue({'ok': True})\\n"
-              "    result = await scenario.run()\\n"
-              "    assert result.status == 'completed'\\n",
+              textwrap.dedent(
+                  """
+                  import pytest
+
+
+                  @pytest.mark.asyncio
+                  async def test_installed_plugin(taskprobe):
+                      async def worker(payload):
+                          return payload["ok"]
+
+                      scenario = taskprobe(worker)
+                      scenario.enqueue({"ok": True})
+                      result = await scenario.run()
+                      assert result.status == "completed"
+                  """
+              ),
               encoding="utf-8",
           )
           subprocess.run([str(python), "-m", "pytest", "-q", "--trace-config", str(smoke)], check=True, cwd=temp_root)
